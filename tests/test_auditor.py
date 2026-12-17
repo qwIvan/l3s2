@@ -1,0 +1,394 @@
+"""Offline unit & integration tests for 「三长两短」 using a local mock HTTP server."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from l3s2 import AuditConfig, AuditEngine, AuditEvent
+from l3s2.probes.common import CALIBRATION_PROBE_TEXT
+from l3s2.reporter import render_vendor_safe_markdown, save_json_report, save_vendor_markdown
+
+
+class MockChannelState:
+    def __init__(self, mode: str = "healthy_claude"):
+        self.mode = mode
+        self.requests: list[tuple[str, dict]] = []
+        self.long_call_count = 0
+
+
+def make_handler(state: MockChannelState):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_json(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                if state.mode == "mixed_channel":
+                    models = [
+                        {"id": "claude-opus-5-5"},
+                        {"id": "claude-opus-4-6-20260206"},
+                        {"id": "gpt-6.2-sol"},
+                        {"id": "gpt-6.1-sol"},
+                        {"id": "gpt-custom-unbanked"},
+                        {"id": "gemini-3.5-flash"},
+                        {"id": "gpt-image-2.5"},
+                    ]
+                elif state.mode == "image_only":
+                    models = [{"id": "gpt-image-1"}, {"id": "gpt-image-2.5"}]
+                elif "claude" in state.mode or state.mode in ("cc_restricted", "zero_cache_claude"):
+                    models = [
+                        {"id": "claude-opus-5-5"},
+                        {"id": "claude-sonnet-5-5"},
+                        {"id": "claude-fable-5-2"},
+                    ]
+                else:
+                    models = [
+                        {"id": "gpt-6.2-sol"},
+                        {"id": "gpt-6.1-sol"},
+                        {"id": "gpt-image-2.5"},
+                    ]
+                self._send_json(200, {"data": models, "object": "list"})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            state.requests.append((self.path, body))
+
+            if state.mode == "cc_restricted":
+                self._send_json(400, {"error": {"message": "我们检测到您的客户端存在异常，请使用标准 Claude Code 客户端请求。"}})
+                return
+
+            if state.mode == "insufficient_balance":
+                self._send_json(403, {"error": {"message": "Insufficient account balance"}})
+                return
+
+            if self.path == "/v1/messages":
+                self._handle_anthropic(body)
+            elif self.path == "/v1/responses":
+                self._handle_openai(body)
+            else:
+                self._send_json(404, {"error": "unknown endpoint"})
+
+        def _handle_anthropic(self, body: dict):
+            model = body["model"]
+            if not body.get("stream"):
+                msg_content = body["messages"][0]["content"]
+                in_tok = 86 if msg_content == CALIBRATION_PROBE_TEXT else 23
+                self._send_json(
+                    200,
+                    {
+                        "id": "msg_test",
+                        "model": model,
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {"input_tokens": in_tok, "output_tokens": 2},
+                    },
+                )
+                return
+
+            state.long_call_count += 1
+            is_first = (state.long_call_count % 3) == 1
+            if state.mode == "zero_cache_claude":
+                cc, cr = 34500, 0
+            else:
+                cc, cr = (34500, 0) if is_first else (0, 34500)
+
+            events = [
+                {
+                    "type": "message_start",
+                    "message": {
+                        "model": model,
+                        "usage": {
+                            "input_tokens": 420,
+                            "cache_creation_input_tokens": cc,
+                            "cache_read_input_tokens": cr,
+                        },
+                    },
+                },
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "12 45 99 201 310"}},
+                {"type": "message_delta", "usage": {"output_tokens": 920}},
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ev in events:
+                self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+
+        def _handle_openai(self, body: dict):
+            model = body["model"]
+            if not body.get("stream"):
+                inp = body.get("input", "")
+                if state.mode == "inflated_4x_openai":
+                    in_tok = 11052 + (100 if inp == CALIBRATION_PROBE_TEXT else 0)
+                else:
+                    in_tok = 7 + (25 if inp == CALIBRATION_PROBE_TEXT else 0)
+                self._send_json(
+                    200,
+                    {
+                        "id": "resp_test",
+                        "model": model,
+                        "output": [{"content": [{"text": "ok"}]}],
+                        "usage": {"input_tokens": in_tok, "output_tokens": 2},
+                    },
+                )
+                return
+
+            state.long_call_count += 1
+            is_first = (state.long_call_count % 3) == 1
+            cached = 0 if is_first else 22000
+            events = [
+                {"type": "response.output_text.delta", "delta": "18 77 142 299 351"},
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "model": model,
+                        "usage": {
+                            "input_tokens": 25000,
+                            "input_tokens_details": {"cached_tokens": cached},
+                            "output_tokens": 950,
+                            "output_tokens_details": {"reasoning_tokens": 420},
+                        },
+                    },
+                },
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ev in events:
+                self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+
+    return Handler
+
+
+class AuditorTests(unittest.TestCase):
+    def _start_server(self, mode: str) -> tuple[ThreadingHTTPServer, str, MockChannelState]:
+        state = MockChannelState(mode)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        return srv, url, state
+
+    def test_healthy_claude_5_requests_per_model(self):
+        srv, url, state = self._start_server("healthy_claude")
+        try:
+            events: list[AuditEvent] = []
+            scorer = lambda samples: {
+                "analysis": {
+                    "prediction": "claude-opus-5.5",
+                    "probability": 0.999,
+                    "results": [{"display_name": "claude-opus-5.5", "score": 3.6, "probability": 0.999}],
+                }
+            }
+            engine = AuditEngine(scorer=scorer)
+            cfg = AuditConfig(base_url=url, api_key="sk-secret-test-key-123456", models=["claude-opus-5-5"], history_pairs=1)
+            report = engine.run(cfg, on_event=events.append)
+
+            self.assertEqual(report.protocol, "anthropic")
+            self.assertEqual(report.verdict, "PASS")
+            self.assertEqual(len(state.requests), 5)  # Exactly 2 short + 3 long
+            mr = report.models[0]
+            self.assertEqual(mr.calibration.overhead_tokens, 23)
+            self.assertEqual(mr.calibration.multiplier, 1.0)
+            self.assertGreater(mr.longctx_rounds[0].cache_hit_pct_avg, 98.0)
+            self.assertTrue(any(e.stage == "done" for e in events))
+
+            # Verify 0600 file permissions, secret redaction, and vendor confidentiality
+            with tempfile.TemporaryDirectory() as td:
+                jp = Path(td) / "report.json"
+                mp = Path(td) / "vendor.md"
+                save_json_report(report, jp, cfg.api_key)
+                save_vendor_markdown(report, mp, cfg.api_key)
+
+                self.assertEqual(stat.S_IMODE(os.stat(jp).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(mp).st_mode), 0o600)
+                self.assertNotIn("sk-secret-test-key-123456", jp.read_text(encoding="utf-8"))
+                md = mp.read_text(encoding="utf-8")
+                for forbidden in ("Dubias", "lmfpd", "fpd", "Treffen Sie", "မြန်မာ"):
+                    self.assertNotIn(forbidden, md)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_healthy_openai_codex(self):
+        srv, url, state = self._start_server("healthy_openai")
+        try:
+            scorer = lambda samples: {
+                "analysis": {
+                    "prediction": "gpt-6.2-sol",
+                    "probability": 0.995,
+                    "results": [{"display_name": "gpt-6.2-sol", "score": 3.4, "probability": 0.995}],
+                }
+            }
+            engine = AuditEngine(scorer=scorer)
+            cfg = AuditConfig(base_url=url, api_key="sk-test-oai", models=["gpt-6.2-sol"], history_pairs=1)
+            report = engine.run(cfg)
+            self.assertEqual(report.protocol, "openai")
+            self.assertEqual(report.verdict, "PASS")
+            self.assertEqual(len(state.requests), 5)
+            self.assertEqual(report.models[0].calibration.overhead_tokens, 7)
+            self.assertEqual(report.models[0].calibration.multiplier, 1.0)
+            self.assertEqual(report.models[0].longctx_rounds[0].cache_hit_pct_avg, 88.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_4x_inflation_circuit_breaker(self):
+        srv, url, state = self._start_server("inflated_4x_openai")
+        try:
+            engine = AuditEngine(scorer=lambda s: {})
+            cfg = AuditConfig(base_url=url, api_key="sk-test-4x", models=["gpt-6.2-sol"], history_pairs=1)
+            report = engine.run(cfg)
+            self.assertEqual(report.verdict, "FAIL")
+            self.assertEqual(len(state.requests), 2)  # Short-circuited after 2-short!
+            mr = report.models[0]
+            self.assertEqual(mr.calibration.multiplier, 4.0)
+            self.assertIn("TOKEN_INFLATION", mr.flags)
+            self.assertIn("PROMPT_INJECTION", mr.flags)
+            self.assertIsNotNone(mr.skipped_longctx_reason)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cc_restricted_and_insufficient_balance(self):
+        for mode, expected_flag in (("cc_restricted", "CC_RESTRICTED"), ("insufficient_balance", "INSUFFICIENT_BALANCE")):
+            srv, url, state = self._start_server(mode)
+            try:
+                engine = AuditEngine(scorer=lambda s: {})
+                cfg = AuditConfig(base_url=url, api_key="sk-test", models=["claude-opus-5-5"], history_pairs=1)
+                report = engine.run(cfg)
+                self.assertEqual(report.verdict, "FAIL")
+                self.assertEqual(len(state.requests), 1)
+                self.assertIn(expected_flag, report.models[0].flags)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_multi_round_mixed_pool_detection(self):
+        srv, url, _ = self._start_server("healthy_openai")
+        try:
+            calls = {"n": 0}
+
+            def mixed_scorer(samples):
+                calls["n"] += 1
+                pred = "gpt-6.2-sol" if calls["n"] == 1 else "gpt-6-luna"
+                return {"analysis": {"prediction": pred, "probability": 0.99, "results": [{"display_name": pred, "score": 3.1, "probability": 0.99}]}}
+
+            engine = AuditEngine(scorer=mixed_scorer)
+            cfg = AuditConfig(base_url=url, api_key="sk-test", models=["gpt-6.2-sol"], rounds=2, history_pairs=1)
+            report = engine.run(cfg)
+            self.assertEqual(report.verdict, "FAIL")
+            self.assertIn("MODEL_SUBSTITUTION", report.models[0].flags)
+            self.assertIn("MIXED_POOL", report.models[0].flags)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_zero_cache_warn(self):
+        srv, url, _ = self._start_server("zero_cache_claude")
+        try:
+            scorer = lambda s: {"analysis": {"prediction": "claude-opus-5.5", "probability": 0.99, "results": [{"display_name": "claude-opus-5.5", "score": 3.5, "probability": 0.99}]}}
+            engine = AuditEngine(scorer=scorer)
+            cfg = AuditConfig(base_url=url, api_key="sk-test", models=["claude-opus-5-5"], history_pairs=1)
+            report = engine.run(cfg)
+            self.assertEqual(report.verdict, "WARN")
+            self.assertIn("CACHE_MISS", report.models[0].flags)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_mixed_channel_auto_discovery_and_per_model_routing(self):
+        srv, url, state = self._start_server("mixed_channel")
+        try:
+            def smart_scorer(samples):
+                return {
+                    "analysis": {
+                        "prediction": "claude-opus-5.5",
+                        "probability": 0.99,
+                        "results": [{"display_name": "claude-opus-5.5", "score": 3.5, "probability": 0.99}],
+                    }
+                }
+
+            engine = AuditEngine(scorer=smart_scorer)
+            cfg = AuditConfig(base_url=url, api_key="sk-mixed", history_pairs=1, max_workers=2)
+            report = engine.run(cfg)
+
+            self.assertEqual(report.protocol, "mixed")
+            self.assertEqual(
+                report.tested_models,
+                ["claude-opus-5-5", "claude-opus-4-6-20260206", "gpt-6.2-sol", "gpt-6.1-sol"],
+            )
+            skipped_map = {x["model"]: x["reason"] for x in report.skipped_models}
+            self.assertEqual(skipped_map["gpt-custom-unbanked"], "not_in_fpd_bank")
+            self.assertEqual(skipped_map["gemini-3.5-flash"], "unsupported_protocol")
+            self.assertEqual(skipped_map["gpt-image-2.5"], "non_chat")
+
+            # Verify per-model wire protocol routing
+            by_model_path = {(body["model"], path) for path, body in state.requests}
+            self.assertIn(("claude-opus-5-5", "/v1/messages"), by_model_path)
+            self.assertIn(("claude-opus-4-6-20260206", "/v1/messages"), by_model_path)
+            self.assertIn(("gpt-6.2-sol", "/v1/responses"), by_model_path)
+            self.assertIn(("gpt-6.1-sol", "/v1/responses"), by_model_path)
+            self.assertEqual(len(state.requests), 20)  # 4 models * 5 requests
+
+            md = render_vendor_safe_markdown(report)
+            self.assertIn("/v1/messages (SSE) + /v1/responses (SSE)", md)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_image_only_channel_returns_warn_no_supported_models(self):
+        srv, url, state = self._start_server("image_only")
+        try:
+            engine = AuditEngine(scorer=lambda s: {})
+            cfg = AuditConfig(base_url=url, api_key="sk-img", history_pairs=1)
+            report = engine.run(cfg)
+            self.assertEqual(report.verdict, "WARN")
+            self.assertIn("NO_SUPPORTED_MODELS", report.flags)
+            self.assertEqual(report.tested_models, [])
+            self.assertEqual(len(state.requests), 0)
+            self.assertEqual(len(report.skipped_models), 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cli_dry_run_standalone(self):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "l3s2"), "https://api.example.com", "-k", "sk-cli-flag-test", "--protocol", "openai", "--dry-run"],
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("三长两短", proc.stdout)
+        for m in ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"):
+            self.assertIn(m, proc.stdout)
+        self.assertNotIn("sk-cli-flag-test", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
