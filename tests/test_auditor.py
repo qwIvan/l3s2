@@ -377,17 +377,45 @@ class AuditorTests(unittest.TestCase):
 
     def test_cli_dry_run_standalone(self):
         proc = subprocess.run(
-            [sys.executable, str(ROOT / "bin" / "l3s2"), "https://api.example.com", "-k", "sk-cli-flag-test", "--protocol", "openai", "--dry-run"],
+            [sys.executable, str(ROOT / "bin" / "l3s2"), "https://api.example.com", "-k", "sk-cli-flag-test", "--protocol", "openai", "--lang", "zh", "--dry-run"],
             cwd="/tmp",
             capture_output=True,
             text=True,
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("三长两短", proc.stdout)
+        self.assertIn("验货报告", proc.stdout)
         for m in ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"):
             self.assertIn(m, proc.stdout)
         self.assertNotIn("sk-cli-flag-test", proc.stdout)
+
+        proc_en = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "l3s2"), "https://api.example.com", "-k", "sk-cli-flag-test", "--protocol", "openai", "--lang", "en", "--dry-run"],
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc_en.returncode, 0, proc_en.stderr)
+        self.assertIn("Audit Report", proc_en.stdout)
+        self.assertIn("2-Short Calib", proc_en.stdout)
+        self.assertNotIn("sk-cli-flag-test", proc_en.stdout)
+
+    def test_vendor_markdown_english(self):
+        srv, url, _ = self._start_server("healthy_claude")
+        try:
+            scorer = lambda s: {"analysis": {"prediction": "claude-opus-5.5", "probability": 0.99, "results": [{"display_name": "claude-opus-5.5", "score": 3.5, "probability": 0.99}]}}
+            engine = AuditEngine(scorer=scorer)
+            cfg = AuditConfig(base_url=url, api_key="sk-en-test", models=["claude-opus-5-5"], history_pairs=1, lang="en")
+            report = engine.run(cfg)
+            md = render_vendor_safe_markdown(report, lang="en")
+            self.assertIn("# API Channel Audit Summary", md)
+            self.assertIn("Requested Model", md)
+            for forbidden in ("Dubias", "lmfpd", "fpd", "sk-en-test"):
+                self.assertNotIn(forbidden, md)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

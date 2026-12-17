@@ -24,6 +24,7 @@ class AuditConfig:
     force_longctx: bool = False
     skip_calibration: bool = False
     dry_run: bool = False
+    lang: str = "auto"  # auto | en | zh
 
 
 @dataclass
