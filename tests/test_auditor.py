@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT / "src"
@@ -28,6 +29,7 @@ class MockChannelState:
         self.mode = mode
         self.requests: list[tuple[str, dict]] = []
         self.headers: list[dict[str, str]] = []
+        self.discovery_headers: list[dict[str, str]] = []
         self.long_call_count = 0
 
 
@@ -46,6 +48,7 @@ def make_handler(state: MockChannelState):
 
         def do_GET(self):
             if self.path == "/v1/models":
+                state.discovery_headers.append({k.lower(): v for k, v in self.headers.items()})
                 if state.mode == "mixed_channel":
                     models = [
                         {"id": "claude-opus-5-5"},
@@ -149,23 +152,36 @@ def make_handler(state: MockChannelState):
 
         def _handle_openai(self, body: dict):
             model = body["model"]
-            if not body.get("stream"):
-                inp = body.get("input", "")
+            if len(body["input"]) == 1:
+                if state.mode in ("openai_sse_error", "openai_incomplete_stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    if state.mode == "openai_sse_error":
+                        ev = {"type": "response.failed", "response": {"error": {"message": "Codex quota exhausted"}}}
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    return
+                inp = body["input"][0]["content"][0]["text"]
                 lines = inp.splitlines() if inp not in ("", ".") else []
                 native_delta = (len(lines) * 8 - 1) if lines else 0
                 if state.mode == "inflated_4x_openai":
                     in_tok = 11052 + native_delta * 4
                 else:
                     in_tok = 7 + native_delta
-                self._send_json(
-                    200,
-                    {
-                        "id": "resp_test",
-                        "model": model,
-                        "output": [{"content": [{"text": "ok"}]}],
-                        "usage": {"input_tokens": in_tok, "output_tokens": 2},
-                    },
-                )
+                response = {
+                    "id": "resp_test",
+                    "model": model,
+                    "output": [{"content": [{"text": "ok"}]}],
+                    "usage": {"input_tokens": in_tok, "output_tokens": 2},
+                }
+                if state.mode == "openai_json_response":
+                    self._send_json(200, response)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    ev = {"type": "response.completed", "response": response}
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                 return
 
             state.long_call_count += 1
@@ -236,7 +252,35 @@ class AuditorTests(unittest.TestCase):
             ]
             self.assertEqual(len(long_user_ids), 3)
             self.assertEqual(len(set(long_user_ids)), 1)
-            self.assertIn("_account__session_", long_user_ids[0])
+            long_identity = json.loads(long_user_ids[0])
+            self.assertEqual(long_identity["account_uuid"], "")
+            self.assertEqual(long_identity["session_id"], report.models[0].longctx_rounds[0].session_id)
+            self.assertEqual(len(long_identity["device_id"]), 64)
+
+            # Every inference request, including both calibration probes, has a Claude Code identity.
+            request_ids = set()
+            device_ids = set()
+            for (_, body), headers in zip(state.requests, state.headers):
+                self.assertRegex(headers["user-agent"], r"^claude-cli/\d+\.\d+\.\d+ \(external, cli\)$")
+                self.assertEqual(headers["x-app"], "cli")
+                self.assertIn("claude-code-20250219", headers["anthropic-beta"].split(","))
+                self.assertEqual(headers["anthropic-version"], "2023-06-01")
+                self.assertEqual(headers["x-stainless-lang"], "js")
+                self.assertEqual(headers["x-stainless-runtime"], "node")
+                self.assertEqual(headers["accept"], "application/json")
+                request_ids.add(str(uuid.UUID(headers["x-client-request-id"])))
+                self.assertEqual(body["system"], [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}])
+                identity = json.loads(body["metadata"]["user_id"])
+                uuid.UUID(identity["session_id"])
+                device_ids.add(identity["device_id"])
+                if body["stream"]:
+                    self.assertEqual(headers["x-stainless-helper-method"], "stream")
+                else:
+                    self.assertNotIn("x-stainless-helper-method", headers)
+            self.assertEqual(len(request_ids), 5)
+            self.assertEqual(len(device_ids), 1)
+            self.assertEqual(state.requests[0][1]["metadata"], state.requests[1][1]["metadata"])
+            self.assertEqual(state.discovery_headers[0]["user-agent"], state.headers[0]["user-agent"])
 
             # Verify no l3s2/1.0 User-Agent and no fixed Chinese template leaked into history
             for hdrs in state.headers:
@@ -287,11 +331,29 @@ class AuditorTests(unittest.TestCase):
             self.assertEqual(report.models[0].calibration.multiplier, 1.0)
             self.assertEqual(report.models[0].longctx_rounds[0].cache_hit_pct_avg, 88.0)
 
+            for (_, body), headers in zip(state.requests, state.headers):
+                self.assertTrue(headers["user-agent"].startswith("codex_cli_rs/" + headers["version"] + " "))
+                self.assertEqual(headers["originator"], "codex_cli_rs")
+                self.assertEqual(headers["openai-beta"], "responses=experimental")
+                self.assertEqual(headers["accept"], "text/event-stream")
+                self.assertEqual(headers["x-codex-window-id"], headers["session_id"])
+                uuid.UUID(headers["session_id"])
+                self.assertEqual(body["prompt_cache_key"], headers["session_id"])
+                self.assertTrue(body["stream"])
+                self.assertFalse(body["store"])
+                self.assertIn("Codex", body["instructions"])
+                self.assertIsInstance(body["input"], list)
+                self.assertIn("reasoning.encrypted_content", body["include"])
+                self.assertEqual(body["reasoning"], {"effort": "low"})
+            self.assertEqual(state.headers[0]["session_id"], state.headers[1]["session_id"])
+            self.assertEqual(state.requests[0][1]["instructions"], state.requests[1][1]["instructions"])
+            self.assertEqual(state.discovery_headers[0]["originator"], "codex_cli_rs")
+
             # Verify sticky session prompt_cache_key + session_id/conversation_id headers across all 3 long OpenAI requests
             long_oai = [
                 (body, hdrs)
                 for (path, body), hdrs in zip(state.requests, state.headers)
-                if path == "/v1/responses" and body.get("stream")
+                if path == "/v1/responses" and len(body["input"]) > 1
             ]
             self.assertEqual(len(long_oai), 3)
             keys = {body.get("prompt_cache_key") for body, _ in long_oai}
@@ -301,6 +363,35 @@ class AuditorTests(unittest.TestCase):
             self.assertIsNotNone(next(iter(keys)))
             self.assertEqual(keys, sids)
             self.assertEqual(keys, cids)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_codex_calibration_stream_failures_stop_before_long_probes(self):
+        for mode, detail in (("openai_sse_error", "Codex quota exhausted"), ("openai_incomplete_stream", "SSE ended")):
+            with self.subTest(mode=mode):
+                srv, url, state = self._start_server(mode)
+                try:
+                    report = AuditEngine(scorer=lambda s: {}).run(AuditConfig(
+                        base_url=url, api_key="sk-test", models=["gpt-6.2-sol"], history_pairs=1,
+                    ))
+                    self.assertEqual(report.verdict, "WARN")
+                    self.assertEqual(len(state.requests), 1)
+                    self.assertIn(detail, report.models[0].calibration.upstream_error)
+                    self.assertEqual(report.models[0].flags, ["UPSTREAM_ERROR"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_codex_calibration_accepts_gateway_json_response(self):
+        srv, url, state = self._start_server("openai_json_response")
+        try:
+            from l3s2.probes.calibration import run_calibration
+
+            result = run_calibration(url + "/v1", "sk-test", "openai", "gpt-6.2-sol")
+            self.assertTrue(result.ok)
+            self.assertEqual(result.multiplier, 1.0)
+            self.assertEqual(len(state.requests), 2)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -336,6 +427,10 @@ class AuditorTests(unittest.TestCase):
                 self.assertIsNotNone(mr.skipped_longctx_reason)
                 # 400 retries once with "." before short-circuiting; 403 short-circuits immediately
                 self.assertLessEqual(len(state.requests), 2)
+                if mode == "cc_restricted":
+                    self.assertEqual(len(state.requests), 2)
+                    self.assertEqual(state.requests[0][1]["metadata"], state.requests[1][1]["metadata"])
+                    self.assertNotEqual(state.headers[0]["x-client-request-id"], state.headers[1]["x-client-request-id"])
             finally:
                 srv.shutdown()
                 srv.server_close()

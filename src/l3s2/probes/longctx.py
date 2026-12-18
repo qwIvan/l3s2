@@ -14,10 +14,13 @@ import uuid
 
 from ..models import LongCtxRoundResult, LongCtxSample, is_model_match
 from .common import (
+    CLAUDE_CODE_SYSTEM,
+    CODEX_INSTRUCTIONS,
+    build_anthropic_metadata,
+    build_client_headers,
     build_turn_texts,
     make_png_base64,
     offline_score_dubias,
-    pick_user_agent,
     sample_challenges,
 )
 
@@ -69,20 +72,12 @@ def _stream_anthropic(
     api_key: str,
     payload: dict,
     timeout: float,
-    user_agent: str | None = None,
 ) -> tuple[LongCtxSample, str]:
     req = urllib.request.Request(
         f"{api_root}/messages",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-            "x-api-key": api_key,
-            "Authorization": f"Bearer {api_key}",
-            "anthropic-version": "2023-06-01",
-            "User-Agent": user_agent or pick_user_agent("anthropic"),
-        },
+        headers=build_client_headers("anthropic", api_key, stream=True),
     )
     t0 = time.monotonic()
     http_status = 0
@@ -156,17 +151,8 @@ def _stream_openai(
     payload: dict,
     timeout: float,
     session_id: str | None = None,
-    user_agent: str | None = None,
 ) -> tuple[LongCtxSample, str]:
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "Authorization": f"Bearer {api_key}",
-        "User-Agent": user_agent or pick_user_agent("openai"),
-    }
-    if session_id:
-        headers["session_id"] = session_id
-        headers["conversation_id"] = session_id
+    headers = build_client_headers("openai", api_key, stream=True, session_id=session_id)
     req = urllib.request.Request(
         f"{api_root}/responses",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -268,7 +254,7 @@ def run_longctx_round(
     round_index: int,
     history_pairs: int = 3,
     seed: int | None = None,
-    effort: str = "high",
+    effort: str = "low",
     max_tokens: int = 4096,
     timeout: float = 180.0,
     on_sample: Callable[[LongCtxSample], None] | None = None,
@@ -277,9 +263,6 @@ def run_longctx_round(
     """Run one 3-long round sharing a 25K+ multimodal prefix and score offline via Dubias."""
     actual_seed = seed if seed is not None else secrets.randbits(32)
     session_id = str(uuid.uuid4())
-    user_hash = hashlib.sha256(f"l3s2:{actual_seed}:{model}".encode("utf-8")).hexdigest()
-    anthropic_user_id = f"user_{user_hash}_account__session_{session_id}"
-    ua = pick_user_agent(protocol)
 
     if protocol == "anthropic":
         history = build_anthropic_history(history_pairs, actual_seed)
@@ -302,20 +285,25 @@ def run_longctx_round(
                 "model": model,
                 "max_tokens": max_tokens,
                 "stream": True,
-                "metadata": {"user_id": anthropic_user_id},
+                "system": [{"type": "text", "text": CLAUDE_CODE_SYSTEM}],
+                "metadata": build_anthropic_metadata(session_id),
                 "messages": list(history) + [{"role": "user", "content": [{"type": "text", "text": ch["prompt"]}]}],
             }
-            sample, text = _stream_anthropic(api_root, api_key, payload, timeout, user_agent=ua)
+            sample, text = _stream_anthropic(api_root, api_key, payload, timeout)
         else:
             payload = {
                 "model": model,
                 "stream": True,
+                "store": False,
+                "instructions": CODEX_INSTRUCTIONS,
+                "parallel_tool_calls": True,
+                "include": ["reasoning.encrypted_content"],
                 "prompt_cache_key": session_id,
                 "input": list(history) + [{"role": "user", "content": [{"type": "input_text", "text": ch["prompt"]}]}],
             }
             if effort and effort.lower() != "none":
                 payload["reasoning"] = {"effort": effort}
-            sample, text = _stream_openai(api_root, api_key, payload, timeout, session_id=session_id, user_agent=ua)
+            sample, text = _stream_openai(api_root, api_key, payload, timeout, session_id=session_id)
 
         sample.challenge = idx
         sample.expected_count = ch["expected_count"]

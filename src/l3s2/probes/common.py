@@ -11,6 +11,7 @@ import random
 import struct
 import subprocess
 import tempfile
+import uuid
 import zlib
 
 from ..models import normalize_model_name, strip_model_date_suffix
@@ -43,31 +44,80 @@ _CAL_EVENTS = (
     "turn", "pass", "drop", "push", "pull", "wait", "exit", "help",
 )
 
-_ANTHROPIC_UAS = (
-    "anthropic-sdk-python/0.45.2",
-    "anthropic-sdk-python/0.48.0",
-    "anthropic-sdk-python/0.49.0",
-    "anthropic-sdk-python/0.51.0",
-    "anthropic-sdk-python/0.52.1",
-    "Anthropic/JS 0.39.0",
-    "Anthropic/JS 0.42.0",
-)
-_OPENAI_UAS = (
-    "openai-python/1.61.0",
-    "openai-python/1.65.4",
-    "openai-python/1.68.2",
-    "openai-python/1.72.0",
-    "openai-python/1.75.0",
-    "OpenAI/JS 4.85.0",
-    "OpenAI/JS 4.91.0",
-)
+# Client identities mirror sub2api's built-in defaults. Keep each version in one place.
+CODEX_VERSION = "0.146.0"
+CLAUDE_CODE_VERSION = "2.1.321"
+CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
+CODEX_INSTRUCTIONS = "You are Codex, a coding agent running on the user's computer."
+_CLAUDE_DEVICE_ID = uuid.uuid4().hex + uuid.uuid4().hex
+_CLAUDE_CODE_BETAS = ",".join((
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "prompt-caching-scope-2026-01-05",
+    "effort-2025-11-24",
+    "context-management-2025-06-27",
+    "thinking-binding-controls-2026-08-01",
+    "mid-conversation-output-config-2026-07-01",
+    "extended-cache-ttl-2025-04-11",
+))
 
 
-def pick_user_agent(protocol: str = "openai", rng: random.Random | None = None) -> str:
-    """Pick a mainstream official SDK User-Agent to blend in with standard client traffic."""
-    r = rng or random.SystemRandom()
-    pool = _ANTHROPIC_UAS if protocol == "anthropic" else _OPENAI_UAS
-    return r.choice(pool)
+def build_client_headers(
+    protocol: str,
+    api_key: str,
+    *,
+    stream: bool = False,
+    session_id: str | None = None,
+) -> dict[str, str]:
+    """Build a consistent Codex CLI or Claude Code identity for each HTTP request."""
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+    if protocol == "anthropic":
+        headers.update({
+            "User-Agent": f"claude-cli/{CLAUDE_CODE_VERSION} (external, cli)",
+            "Accept": "application/json",  # Claude Code uses JSON Accept even for SSE.
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "anthropic-beta": _CLAUDE_CODE_BETAS,
+            "x-app": "cli",
+            "x-stainless-lang": "js",
+            "x-stainless-package-version": "0.94.0",
+            "x-stainless-os": "Linux",
+            "x-stainless-arch": "arm64",
+            "x-stainless-runtime": "node",
+            "x-stainless-runtime-version": "v24.3.0",
+            "x-stainless-retry-count": "0",
+            "x-stainless-timeout": "600",
+            "anthropic-dangerous-direct-browser-access": "true",
+            "x-client-request-id": str(uuid.uuid4()),
+        })
+        if stream:
+            headers["x-stainless-helper-method"] = "stream"
+    else:
+        headers.update({
+            "User-Agent": f"codex_cli_rs/{CODEX_VERSION} (Ubuntu 22.4.0; x86_64) xterm-256color",
+            "Accept": "text/event-stream" if stream else "application/json",
+            "originator": "codex_cli_rs",
+            "version": CODEX_VERSION,
+            "OpenAI-Beta": "responses=experimental",
+            "x-codex-window-id": session_id or str(uuid.uuid4()),
+        })
+        if session_id:
+            headers["session_id"] = session_id
+            headers["conversation_id"] = session_id
+    return headers
+
+
+def build_anthropic_metadata(session_id: str) -> dict[str, str]:
+    """Claude Code >= 2.1.78 sends user_id as a JSON string."""
+    return {"user_id": json.dumps({
+        "device_id": _CLAUDE_DEVICE_ID,
+        "account_uuid": "",
+        "session_id": session_id,
+    }, separators=(",", ":"))}
 
 
 def build_calibration_probe(

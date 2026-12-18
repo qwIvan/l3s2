@@ -19,6 +19,7 @@
 - **零第三方 Python 依赖**：仅使用 Python 3.10+ 标准库；本地 `lmfpd` / `npx lmfpd@latest` 仅用于 `--input` 离线打分。
 - **`/v1/models` 智能全量发现**：默认先拉取 `GET /v1/models`，自动对照 `lmfpd` 指纹参考库（兼容日期后缀与集群别名），把全部支持检测的 Claude/OpenAI 模型筛出来全检一遍，并清晰列出跳过的模型及原因。
 - **混合中转站逐模型自动分流**：默认 `--protocol auto` 下，`claude-*` 自动走 `/v1/messages`，`gpt-*`/`codex` 自动走 `/v1/responses`。
+- **客户端请求模拟**：参考 `sub2api`，GPT 请求统一使用 Codex CLI 身份（`codex_cli_rs/0.146.0`），Claude 请求统一使用 Claude Code 身份（`claude-cli/2.1.321`）。两短与三长均携带对应的请求头、精简身份提示词和会话信息；GPT 两短也使用流式 Responses，并设置 `store: false`；Claude 使用 JSON 字符串格式的 `metadata.user_id`，每次请求生成新的 `x-client-request-id`。同一组两短、同一轮三长分别共享会话。
 - **中英双语输出**：支持 `--lang auto | zh | en`（默认跟随系统 locale），终端表格与渠道商客观报告均支持双语。
 - **安全报告输出**：自动脱敏 API Key 并以 `0600` 权限写入 JSON（`-o`）与渠道商可截图客观 Markdown 报告（`--vendor-md`）。
 
@@ -71,6 +72,10 @@ l3s2 https://api.example.com -k "sk-xxx"
 | **WARN** | `CACHE_MISS` | 三长后两次请求的平均前缀缓存命中率 `< 50%` |
 | **WARN** | `UPSTREAM_ERROR` | 两短校准阶段上游 HTTP/网络报错（报告保留原始错误摘要） |
 | **WARN** | `PARTIAL_OR_FULL_HTTP_ERROR` | 三长阶段部分或全部请求非 200 |
+
+GPT 两短校准固定使用 `reasoning.effort: low`，三长探测也默认使用 `low`，以减少推理耗时；`--effort` 可覆盖三长探测的设置。
+
+空输入基线包含客户端模拟所需的精简身份提示词开销，仍按 `> 100` tokens 判断异常；两短使用相同身份提示词，计费倍率继续按 token 差值计算。GPT 两短的流内错误或未完成的流会记为 `UPSTREAM_ERROR`，并按默认策略跳过三长请求。
 
 ---
 

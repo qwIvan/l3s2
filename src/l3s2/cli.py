@@ -47,7 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rounds", type=int, default=1, help="Long-context repeat rounds (default: 1; >1 catches mixed pools)")
     p.add_argument("--history-pairs", type=int, default=3, help="Multi-turn history pairs (default: 3 ≈ 25K–35K tokens)")
     p.add_argument("--seed", type=int, default=None, help="Reproducible RNG seed (default: random)")
-    p.add_argument("--effort", default="high", help="OpenAI Responses reasoning.effort (default: high; pass 'none' to omit)")
+    p.add_argument("--effort", default="low", help="OpenAI Responses reasoning.effort for long probes (default: low; pass 'none' to omit)")
     p.add_argument("--max-tokens", type=int, default=4096, help="Anthropic max_tokens (default: 4096)")
     p.add_argument("--timeout", type=float, default=180.0, help="Per-request timeout in seconds (default: 180)")
     p.add_argument("--workers", type=int, default=3, help="Concurrent model workers (default: 3)")

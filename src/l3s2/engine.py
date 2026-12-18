@@ -15,7 +15,7 @@ from .models import (
     is_model_match,
     normalize_model_name,
 )
-from .probes.calibration import fetch_models_list, plan_target_models, run_calibration
+from .probes.calibration import fetch_models_list, infer_protocol, plan_target_models, run_calibration
 from .probes.common import normalize_api_root, offline_score_dubias
 from .probes.longctx import run_longctx_round
 
@@ -102,7 +102,8 @@ class AuditEngine:
                 on_event(ev)
 
         api_root = normalize_api_root(config.base_url)
-        listed_models = [] if config.dry_run else fetch_models_list(api_root, config.api_key)
+        discovery_protocol = infer_protocol([], config.models, config.protocol)
+        listed_models = [] if config.dry_run else fetch_models_list(api_root, config.api_key, protocol=discovery_protocol)
         target_plan, skipped_models, overall_protocol = plan_target_models(
             listed_models=listed_models,
             requested_models=config.models,

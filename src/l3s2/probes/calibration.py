@@ -5,14 +5,18 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+import uuid
 
 from ..models import CalibrationResult, normalize_model_name
 from .common import (
     DEFAULT_CLAUDE_MODELS,
     DEFAULT_OPENAI_MODELS,
+    CLAUDE_CODE_SYSTEM,
+    CODEX_INSTRUCTIONS,
+    build_anthropic_metadata,
     build_calibration_probe,
+    build_client_headers,
     is_fpd_supported_model,
-    pick_user_agent,
 )
 
 NON_CHAT_KEYWORDS = ("image", "dall-e", "whisper", "tts", "embedding", "moderation", "audio", "sora")
@@ -23,14 +27,13 @@ def _is_chat_model(model_id: str) -> bool:
     return not any(k in low for k in NON_CHAT_KEYWORDS)
 
 
-def fetch_models_list(api_root: str, api_key: str, timeout: float = 15.0) -> list[str]:
+def fetch_models_list(api_root: str, api_key: str, timeout: float = 15.0, protocol: str = "openai") -> list[str]:
+    headers = build_client_headers(protocol, api_key)
+    # Mixed gateways may use either authentication header for model discovery.
+    headers["x-api-key"] = api_key
     req = urllib.request.Request(
         f"{api_root}/models",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "x-api-key": api_key,
-            "User-Agent": pick_user_agent("openai"),
-        },
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -146,34 +149,31 @@ def _send_short_request(
     model: str,
     text: str,
     timeout: float,
-    user_agent: str,
+    session_id: str,
 ) -> tuple[int, dict, str]:
+    headers = build_client_headers(protocol, api_key, stream=protocol == "openai", session_id=session_id)
     if protocol == "anthropic":
         endpoint = f"{api_root}/messages"
         payload = {
             "model": model,
             "max_tokens": 16,
             "stream": False,
+            "system": [{"type": "text", "text": CLAUDE_CODE_SYSTEM}],
+            "metadata": build_anthropic_metadata(session_id),
             "messages": [{"role": "user", "content": text}],
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "x-api-key": api_key,
-            "Authorization": f"Bearer {api_key}",
-            "anthropic-version": "2023-06-01",
-            "User-Agent": user_agent,
         }
     else:
         endpoint = f"{api_root}/responses"
         payload = {
             "model": model,
-            "input": text,
-            "stream": False,
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": user_agent,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}],
+            "instructions": CODEX_INSTRUCTIONS,
+            "stream": True,
+            "store": False,
+            "parallel_tool_calls": True,
+            "include": ["reasoning.encrypted_content"],
+            "reasoning": {"effort": "low"},
+            "prompt_cache_key": session_id,
         }
 
     req = urllib.request.Request(
@@ -184,6 +184,19 @@ def _send_short_request(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.headers.get_content_type() == "text/event-stream":
+                # Codex requires streaming even for the short calibration probes.
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                        continue
+                    ev = json.loads(line[5:])
+                    if ev.get("type") == "response.completed":
+                        body = ev["response"]
+                        return resp.status, body, json.dumps(body, ensure_ascii=False)
+                    if ev.get("type") in ("response.failed", "response.incomplete", "error"):
+                        return resp.status, {"error": ev}, line[5:]
+                return resp.status, {"error": "incomplete_stream"}, "SSE ended without response.completed"
             raw = resp.read().decode("utf-8", errors="replace")
             try:
                 return resp.status, json.loads(raw), raw
@@ -243,16 +256,16 @@ def run_calibration(
 ) -> CalibrationResult:
     """Run the 2-short calibration requests: (1) empty baseline, (2) dynamic SVO probe."""
     probe_text, expected_delta = build_calibration_probe(protocol, model=model)
-    ua = pick_user_agent(protocol)
+    session_id = str(uuid.uuid4())
     res = CalibrationResult(expected_delta=expected_delta)
 
     # Short 1: empty baseline (fallback to "." if gateway rejects empty string with 400)
-    st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, "", timeout, ua)
+    st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, "", timeout, session_id)
     if st1 == 400:
-        st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, ".", timeout, ua)
+        st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, ".", timeout, session_id)
     res.http_status_base = st1
 
-    if st1 != 200:
+    if st1 != 200 or body1.get("error"):
         _classify_error(st1, raw1, res)
         return res
 
@@ -261,9 +274,9 @@ def run_calibration(
     res.response_model = rm1
 
     # Short 2: dynamic English SVO calibration probe
-    st2, body2, raw2 = _send_short_request(api_root, api_key, protocol, model, probe_text, timeout, ua)
+    st2, body2, raw2 = _send_short_request(api_root, api_key, protocol, model, probe_text, timeout, session_id)
     res.http_status_probe = st2
-    if st2 != 200:
+    if st2 != 200 or body2.get("error"):
         _classify_error(st2, raw2, res)
         return res
 
@@ -287,7 +300,7 @@ def run_calibration(
             if mult >= 1.25 or mult <= 0.75:
                 res.flags.append("TOKEN_INFLATION")
 
-    # Baseline injection threshold: normal Claude is 15-24, normal OpenAI Responses is 13-24
+    # Includes the minimal client identity prompt; keep it well below this threshold.
     if tok1 is not None and tok1 > 100:
         res.flags.append("PROMPT_INJECTION")
 

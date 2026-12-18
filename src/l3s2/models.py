@@ -17,7 +17,7 @@ class AuditConfig:
     rounds: int = 1
     history_pairs: int = 3
     seed: int | None = None
-    effort: str = "high"  # OpenAI Responses reasoning effort
+    effort: str = "low"  # OpenAI Responses reasoning effort
     max_tokens: int = 4096
     timeout: float = 180.0
     max_workers: int = 3

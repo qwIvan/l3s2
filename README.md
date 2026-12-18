@@ -19,6 +19,7 @@ Uses the **3-Long 2-Short (`l3s2`)** method — only **5 requests per model**:
 - **Zero third-party Python dependencies** (Python 3.10+ standard library only; invokes local `lmfpd` / `npx lmfpd@latest` strictly offline via `--input`).
 - **Smart `/v1/models` auto-discovery**: fetches `GET /v1/models`, matches against `lmfpd`'s reference fingerprint bank (including date suffixes and known cluster aliases), and automatically skips non-chat / unbanked / unsupported-protocol models with clear reasons.
 - **Per-model protocol routing**: on mixed relay endpoints (`--protocol auto`), `claude-*` models automatically route to `/v1/messages` and `gpt-*`/`codex` models route to `/v1/responses`.
+- **Client request emulation**: following `sub2api`, GPT requests use a Codex CLI identity (`codex_cli_rs/0.146.0`), and Claude requests use a Claude Code identity (`claude-cli/2.1.321`). Both short and long probes carry the corresponding headers, minimal identity prompt, and session metadata. GPT short probes also use streaming Responses with `store: false`; Claude uses JSON-string `metadata.user_id` and a fresh `x-client-request-id` per request. Each calibration pair and each long-probe round shares its own session.
 - **Bilingual CLI & reports**: auto-detects locale (`--lang auto | en | zh`) for both terminal tables and vendor-safe Markdown reports.
 - **Safe reporting**: writes redacted `0600` JSON reports (`-o`) and vendor-safe objective Markdown summaries (`--vendor-md`).
 
@@ -71,6 +72,10 @@ l3s2 https://api.example.com -k "sk-xxx"
 | **WARN** | `CACHE_MISS` | Average prefix cache hit rate `< 50%` on turns 2–3 |
 | **WARN** | `UPSTREAM_ERROR` | Non-200 HTTP or network error during 2-short calibration (raw error preserved) |
 | **WARN** | `PARTIAL_OR_FULL_HTTP_ERROR` | Non-200 responses during 3-long probes |
+
+GPT short calibration probes always use `reasoning.effort: low`, and long probes also default to `low` to reduce reasoning latency. Use `--effort` to override the setting for long probes.
+
+The empty-input baseline includes the minimal client identity prompt and retains the `> 100` token threshold. Both short probes use the same identity prompt, so the billing multiplier still uses the token delta. In-stream errors or unfinished streams during GPT calibration produce `UPSTREAM_ERROR` and skip the long probes by default.
 
 ---
 
