@@ -8,12 +8,11 @@ import urllib.request
 
 from ..models import CalibrationResult, normalize_model_name
 from .common import (
-    CALIBRATION_PROBE_TEXT,
     DEFAULT_CLAUDE_MODELS,
     DEFAULT_OPENAI_MODELS,
-    EXPECTED_DELTA_ANTHROPIC,
-    EXPECTED_DELTA_OPENAI,
+    build_calibration_probe,
     is_fpd_supported_model,
+    pick_user_agent,
 )
 
 NON_CHAT_KEYWORDS = ("image", "dall-e", "whisper", "tts", "embedding", "moderation", "audio", "sora")
@@ -30,7 +29,7 @@ def fetch_models_list(api_root: str, api_key: str, timeout: float = 15.0) -> lis
         headers={
             "Authorization": f"Bearer {api_key}",
             "x-api-key": api_key,
-            "User-Agent": "l3s2/1.0",
+            "User-Agent": pick_user_agent("openai"),
         },
     )
     try:
@@ -147,6 +146,7 @@ def _send_short_request(
     model: str,
     text: str,
     timeout: float,
+    user_agent: str,
 ) -> tuple[int, dict, str]:
     if protocol == "anthropic":
         endpoint = f"{api_root}/messages"
@@ -161,7 +161,7 @@ def _send_short_request(
             "x-api-key": api_key,
             "Authorization": f"Bearer {api_key}",
             "anthropic-version": "2023-06-01",
-            "User-Agent": "anthropic-sdk-python/0.49.0",
+            "User-Agent": user_agent,
         }
     else:
         endpoint = f"{api_root}/responses"
@@ -173,7 +173,7 @@ def _send_short_request(
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "openai-python/1.0",
+            "User-Agent": user_agent,
         }
 
     req = urllib.request.Request(
@@ -241,14 +241,15 @@ def run_calibration(
     model: str,
     timeout: float = 30.0,
 ) -> CalibrationResult:
-    """Run the 2-short calibration requests: (1) empty baseline, (2) fixed multi-script probe."""
-    expected_delta = EXPECTED_DELTA_ANTHROPIC if protocol == "anthropic" else EXPECTED_DELTA_OPENAI
+    """Run the 2-short calibration requests: (1) empty baseline, (2) dynamic SVO probe."""
+    probe_text, expected_delta = build_calibration_probe(protocol, model=model)
+    ua = pick_user_agent(protocol)
     res = CalibrationResult(expected_delta=expected_delta)
 
     # Short 1: empty baseline (fallback to "." if gateway rejects empty string with 400)
-    st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, "", timeout)
+    st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, "", timeout, ua)
     if st1 == 400:
-        st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, ".", timeout)
+        st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, ".", timeout, ua)
     res.http_status_base = st1
 
     if st1 != 200:
@@ -259,8 +260,8 @@ def run_calibration(
     res.overhead_tokens = tok1
     res.response_model = rm1
 
-    # Short 2: fixed calibration sentence
-    st2, body2, raw2 = _send_short_request(api_root, api_key, protocol, model, CALIBRATION_PROBE_TEXT, timeout)
+    # Short 2: dynamic English SVO calibration probe
+    st2, body2, raw2 = _send_short_request(api_root, api_key, protocol, model, probe_text, timeout, ua)
     res.http_status_probe = st2
     if st2 != 200:
         _classify_error(st2, raw2, res)

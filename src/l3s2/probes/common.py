@@ -15,13 +15,90 @@ import zlib
 
 from ..models import normalize_model_name, strip_model_date_suffix
 
-# Calibrated fixed probe text (from lmfpd tokenizer bank `my-prose`)
-# Verified native deltas (probe_tokens - empty_baseline_tokens):
-#   Anthropic Claude (4.6 & 5.5/5.2): 63
-#   OpenAI Responses (o200k):         25
-CALIBRATION_PROBE_TEXT = "မြန်မာဘာသာစကားသည် မြန်မာနိုင်ငံ၏ ရုံးသုံးဘာသာစကားဖြစ်သည်။"
-EXPECTED_DELTA_ANTHROPIC = 63
-EXPECTED_DELTA_OPENAI = 25
+# Dynamic Short-2 calibration vocabulary (short high-frequency root English words = 1 token in both Claude & OpenAI o200k)
+_CAL_LEADS = ("The", "This", "Each", "One", "That")
+_CAL_SUBJECTS = (
+    "node", "host", "user", "team", "code", "tool", "task", "core",
+    "port", "disk", "file", "list", "page", "link", "plan", "rule",
+    "test", "step", "mode", "line", "pool", "tree", "gate", "lock",
+    "bank", "cell", "site", "room", "desk", "unit",
+)
+_CAL_VERBS = (
+    "read", "sent", "kept", "made", "held", "left", "took", "gave",
+    "used", "gets", "sets", "adds", "cuts", "puts", "sees", "runs",
+    "asks", "pays", "fits", "ends", "lost", "paid", "said", "told",
+    "went", "came", "felt", "knew", "drew", "grew",
+)
+_CAL_DETS = ("the", "each", "this", "one", "that")
+_CAL_OBJECTS = (
+    "file", "list", "page", "link", "plan", "rule", "test", "step",
+    "mode", "line", "data", "time", "date", "name", "path", "size",
+    "rate", "load", "form", "view", "note", "text", "word", "part",
+    "item", "unit", "type", "kind", "mark", "sign",
+)
+_CAL_PREPS = ("after", "before", "under", "near", "from", "with", "into", "over")
+_CAL_EVENTS = (
+    "work", "test", "call", "read", "save", "send", "move", "open",
+    "stop", "load", "show", "plan", "list", "view", "form", "play",
+    "turn", "pass", "drop", "push", "pull", "wait", "exit", "help",
+)
+
+_ANTHROPIC_UAS = (
+    "anthropic-sdk-python/0.45.2",
+    "anthropic-sdk-python/0.48.0",
+    "anthropic-sdk-python/0.49.0",
+    "anthropic-sdk-python/0.51.0",
+    "anthropic-sdk-python/0.52.1",
+    "Anthropic/JS 0.39.0",
+    "Anthropic/JS 0.42.0",
+)
+_OPENAI_UAS = (
+    "openai-python/1.61.0",
+    "openai-python/1.65.4",
+    "openai-python/1.68.2",
+    "openai-python/1.72.0",
+    "openai-python/1.75.0",
+    "OpenAI/JS 4.85.0",
+    "OpenAI/JS 4.91.0",
+)
+
+
+def pick_user_agent(protocol: str = "openai", rng: random.Random | None = None) -> str:
+    """Pick a mainstream official SDK User-Agent to blend in with standard client traffic."""
+    r = rng or random.SystemRandom()
+    pool = _ANTHROPIC_UAS if protocol == "anthropic" else _OPENAI_UAS
+    return r.choice(pool)
+
+
+def build_calibration_probe(
+    protocol: str,
+    model: str = "",
+    rng: random.Random | None = None,
+) -> tuple[str, int]:
+    """Generate a dynamic realistic English SVO probe and return (text, expected_native_delta).
+
+    Empirically calibrated against native tokenizers:
+      - OpenAI o200k_base:      8 * lines - 1 (exact; `.\\n` merges into 1 token)
+      - Anthropic Claude 4.5/4.6: 9 * lines - 2 (`.` and `\\n` stay separate)
+      - Anthropic Claude 4.7+/5.x: ~10.4 * lines (newer Claude tokenizer)
+    """
+    r = rng or random.SystemRandom()
+    num_lines = r.randint(6, 9)
+    lines = [
+        f"{r.choice(_CAL_LEADS)} {r.choice(_CAL_SUBJECTS)} {r.choice(_CAL_VERBS)} "
+        f"{r.choice(_CAL_DETS)} {r.choice(_CAL_OBJECTS)} {r.choice(_CAL_PREPS)} {r.choice(_CAL_EVENTS)}."
+        for _ in range(num_lines)
+    ]
+    text = "\n".join(lines)
+    if protocol == "anthropic":
+        norm = normalize_model_name(model)
+        if any(ver in norm for ver in ("4.5", "4.6")):
+            expected_delta = num_lines * 9 - 2
+        else:
+            expected_delta = round(num_lines * 10.4)
+    else:
+        expected_delta = num_lines * 8 - 1
+    return text, expected_delta
 
 DEFAULT_CLAUDE_MODELS = ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"]
 DEFAULT_OPENAI_MODELS = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"]
@@ -125,6 +202,7 @@ def make_png_base64(width: int, height: int, rng: random.Random) -> str:
 
 
 def build_turn_texts(idx: int, rng: random.Random, has_image: bool) -> tuple[str, str, str | None]:
+    """Procedurally generate realistic English backend code, runtime logs, and brief notes with zero fixed templates."""
     prefixes = [
         "ledger", "limiter", "ingest", "cache", "scheduler", "index", "gateway",
         "billing", "wal", "rollup", "router", "broker", "worker", "syncer", "archiver",
@@ -132,8 +210,37 @@ def build_turn_texts(idx: int, rng: random.Random, has_image: bool) -> tuple[str
     langs = ["Go", "Rust", "Python", "TypeScript", "Java", "C++"]
     stores = ["PostgreSQL", "Redis", "Kafka", "Memcached", "Etcd", "ClickHouse", "NVMe", "Parquet"]
     verbs = ["validate", "acquire", "flush", "compact", "rebalance", "verify", "dispatch", "commit"]
-    actions = ["checksum", "partition lease", "watermark", "batch offset", "snapshot", "quorum ack"]
-    risks = ["锁竞争", "重试风暴", "热点分区倾斜", "尾延迟放大", "重复提交", "内存积压", "连接池耗尽"]
+    actions = ["checksum", "partition_lease", "watermark", "batch_offset", "snapshot", "quorum_ack"]
+    issues = [
+        "lock contention", "retry storms", "hot shard skew", "tail latency spikes",
+        "duplicate commits", "queue backlog", "connection pool exhaustion", "stale leases",
+    ]
+    openers = [
+        "Check these code paths and logs",
+        "Review this service trace and implementation",
+        "Inspect the following handler and metrics",
+        "Look over this module and runtime output",
+        "Analyze these worker logs and routines",
+    ]
+    closers = [
+        "List the top root causes and rollout checks.",
+        "Rank likely bottlenecks and telemetry gaps.",
+        "Summarize failure modes and canary steps.",
+        "Outline mitigation steps and alert thresholds.",
+    ]
+    img_notes = [
+        "Attached is the dashboard snapshot for this window.",
+        "See the attached latency chart for context.",
+        "Included the monitoring graph from the same interval.",
+    ]
+    note_actions = [
+        "decouple lease renewal from batch flush",
+        "add jittered exponential backoff",
+        "bound inflight concurrency per partition",
+        "shed non-critical background compaction",
+        "split read and write connection pools",
+        "emit per-shard queue wait histograms",
+    ]
 
     token_id = f"{rng.randrange(16**6):06x}"
     module = f"{rng.choice(prefixes)}_{token_id}_r{idx:02d}"
@@ -141,38 +248,33 @@ def build_turn_texts(idx: int, rng: random.Random, has_image: bool) -> tuple[str
 
     code_lines = [
         f"func {rng.choice(verbs)}_{module}_s{k:02d}(ctx context.Context, shard int, reqID string, attempt int) "
-        f"(Stat_{token_id}_{k:02d}, error) {{ // step {k}: {rng.choice(verbs)} {rng.choice(actions)} on {store} "
-        f"(shard % {rng.randint(5, 63)}), span={token_id}_{idx:02d}_{k:02d}, off={rng.randint(10000, 999999)} }}"
+        f"(Stat_{token_id}_{k:02d}, error) {{ // {rng.choice(verbs)} {rng.choice(actions)} on {store} "
+        f"shard={rng.randint(5, 63)} span={token_id}_{idx:02d}_{k:02d} off={rng.randint(10000, 999999)} }}"
         for k in range(1, 55)
     ]
     log_lines = [
-        f"2026-12-15T{rng.randint(0,23):02d}:{rng.randint(0,59):02d}:{rng.randint(0,59):02d}Z level=INFO "
-        f"svc={module} lang={lang} store={store} p50_ms={rng.randint(5,60)} p99_ms={rng.randint(70,480)} "
-        f"queue_depth={rng.randint(1,320)} inflight={rng.randint(1,128)} "
-        f"msg=\"checkpoint flush completed for seg_{token_id}_{idx:02d}_{k:02d}\""
+        f"2026-12-{rng.randint(10,28):02d}T{rng.randint(0,23):02d}:{rng.randint(0,59):02d}:{rng.randint(0,59):02d}Z "
+        f"level=INFO svc={module} lang={lang} store={store} p50_ms={rng.randint(5,60)} p99_ms={rng.randint(70,480)} "
+        f"queue_depth={rng.randint(1,320)} inflight={rng.randint(1,128)} seg=seg_{token_id}_{idx:02d}_{k:02d}"
         for k in range(1, 35)
     ]
-    picked_risks = "、".join(rng.sample(risks, 3))
+    picked_issues = ", ".join(rng.sample(issues, 3))
     user_text = (
-        f"第 {idx} 轮排查（批次 `{token_id}`）：模块 `{module}`（技术栈 {lang} + {store}）。\n"
-        f"请结合以下伪代码片段与运行日志，重点分析高并发写入与节点重启场景下的 {picked_risks} 等风险：\n\n"
-        f"```text\n" + "\n".join(code_lines) + "\n```\n\n"
-        f"采样日志如下：\n```log\n" + "\n".join(log_lines) + "\n```\n"
-        f"请给出根因排序、可观测性指标补充建议以及灰度验证方案。"
+        f"{rng.choice(openers)} for `{module}` ({lang} / {store}, focus: {picked_issues}):\n\n"
+        f"```go\n" + "\n".join(code_lines) + "\n```\n\n"
+        f"```log\n" + "\n".join(log_lines) + "\n```\n\n"
+        f"{rng.choice(closers)}"
     )
-    img_caption = f"上面附带了一张第 {idx} 轮（批次 {token_id}）的监控截图，请一并参考。" if has_image else None
+    img_caption = rng.choice(img_notes) if has_image else None
 
-    assistant_sections = [
-        f"{s}. 针对 `{module}` 的第 {s} 项风险点（{rng.choice(risks)} / {store}）："
-        f"当 `p99_ms > {rng.randint(100,350)}ms` 且 `queue_depth > {rng.randint(60,220)}` 时，"
-        f"建议解耦租约续期与批量刷盘，采用带抖动的指数退避（base={rng.randint(20,200)}ms, cap={rng.randint(1500,5000)}ms），"
-        f"并在 `span={token_id}_{idx:02d}_{s:02d}` 补充延迟与重试原因指标；灰度先切 {rng.choice([2,5,10])}% 流量观察 30 分钟。"
+    assistant_bullets = [
+        f"- `{module}` item {s} ({rng.choice(issues)} on {store}): when `p99_ms > {rng.randint(100,350)}` "
+        f"and `queue_depth > {rng.randint(60,220)}`, {rng.choice(note_actions)} "
+        f"(base={rng.randint(20,200)}ms, cap={rng.randint(1500,5000)}ms, span={token_id}_{idx:02d}_{s:02d}); "
+        f"canary at {rng.choice([2, 5, 10])}% for {rng.choice([15, 20, 30])}m."
         for s in range(1, 16)
     ]
-    assistant_text = (
-        f"已收到第 {idx} 轮关于 `{module}`（批次 `{token_id}`）的分析请求。\n\n"
-        f"### 核心排查结论\n" + "\n".join(assistant_sections) + f"\n\n总结：优先治理 `{store}` 的 {picked_risks}。"
-    )
+    assistant_text = "\n".join(assistant_bullets) + f"\n\nPriority: mitigate {picked_issues} on `{store}`."
     return user_text, assistant_text, img_caption
 
 

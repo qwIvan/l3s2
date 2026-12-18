@@ -19,7 +19,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from l3s2 import AuditConfig, AuditEngine, AuditEvent
-from l3s2.probes.common import CALIBRATION_PROBE_TEXT
+from l3s2.probes.common import build_calibration_probe
 from l3s2.reporter import render_vendor_safe_markdown, save_json_report, save_vendor_markdown
 
 
@@ -101,7 +101,13 @@ def make_handler(state: MockChannelState):
             if not body.get("stream"):
                 msg_content = body["messages"][0]["content"]
                 base = 250 if state.mode == "prompt_injection_claude" else 9
-                in_tok = (base + 63) if msg_content == CALIBRATION_PROBE_TEXT else base
+                if msg_content in ("", "."):
+                    in_tok = base
+                else:
+                    lines = msg_content.splitlines()
+                    per_line = 9 if ("4-6" in model or "4.6" in model) else 10.4
+                    delta = (len(lines) * 9 - 2) if per_line == 9 else round(len(lines) * 10.4)
+                    in_tok = base + delta
                 self._send_json(
                     200,
                     {
@@ -145,10 +151,12 @@ def make_handler(state: MockChannelState):
             model = body["model"]
             if not body.get("stream"):
                 inp = body.get("input", "")
+                lines = inp.splitlines() if inp not in ("", ".") else []
+                native_delta = (len(lines) * 8 - 1) if lines else 0
                 if state.mode == "inflated_4x_openai":
-                    in_tok = 11052 + (100 if inp == CALIBRATION_PROBE_TEXT else 0)
+                    in_tok = 11052 + native_delta * 4
                 else:
-                    in_tok = 7 + (25 if inp == CALIBRATION_PROBE_TEXT else 0)
+                    in_tok = 7 + native_delta
                 self._send_json(
                     200,
                     {
@@ -229,6 +237,18 @@ class AuditorTests(unittest.TestCase):
             self.assertEqual(len(long_user_ids), 3)
             self.assertEqual(len(set(long_user_ids)), 1)
             self.assertIn("_account__session_", long_user_ids[0])
+
+            # Verify no l3s2/1.0 User-Agent and no fixed Chinese template leaked into history
+            for hdrs in state.headers:
+                self.assertNotIn("l3s2", (hdrs.get("user-agent") or "").lower())
+            long_payload_str = json.dumps([b for p, b in state.requests if b.get("stream")], ensure_ascii=False)
+            self.assertNotIn("核心排查结论", long_payload_str)
+            self.assertNotIn("第 1 轮排查", long_payload_str)
+
+            # Verify dynamic calibration probe varies across calls
+            p1, _ = build_calibration_probe("anthropic", "claude-opus-5-5")
+            p2, _ = build_calibration_probe("anthropic", "claude-opus-5-5")
+            self.assertNotEqual(p1, p2)
 
             # Verify 0600 file permissions, secret redaction, and vendor confidentiality
             with tempfile.TemporaryDirectory() as td:

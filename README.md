@@ -7,9 +7,9 @@ A standalone, self-contained, zero-dependency Python 3.10+ CLI auditor for exter
 Uses the **3-Long 2-Short (`l3s2`)** method — only **5 requests per model**:
 1. **2-Short calibration (~2s, near-zero cost)**:
    - **Short 1 (empty baseline)**: detects hidden system prompt injection (`overhead`), and immediately short-circuits on upstream HTTP/network errors while preserving the raw error detail.
-   - **Short 2 (fixed multi-script probe)**: computes the exact billing multiplier `(tok_2 - tok_1) / native_delta` to catch 2×/4× token inflation, and checks `response.model` remapping.
+   - **Short 2 (dynamic English SVO probe)**: generates a fresh multi-line English technical probe each run (zero fixed strings) and computes the exact billing multiplier `(tok_2 - tok_1) / native_delta` to catch 2×/4× token inflation, while checking `response.model` remapping.
 2. **3-Long multimodal probes (~1 min)**:
-   - Shares a dynamically seeded 25K–35K token multi-turn code/log + 256×256 PNG image prefix (with `cache_control: ephemeral` + per-round `metadata.user_id` on Anthropic, and `prompt_cache_key` + `session_id`/`conversation_id` headers on OpenAI for sticky-session routing), randomly samples 3 distinct languages from an 11-language prompt bank sequentially, and scores the collected replies offline via `lmfpd --input`.
+   - Shares a dynamically seeded 25K–35K token procedural English code/log + 256×256 PNG image prefix (zero fixed templates; with `cache_control: ephemeral` + per-round `metadata.user_id` on Anthropic, and `prompt_cache_key` + `session_id`/`conversation_id` headers on OpenAI for sticky-session routing), randomly samples 3 distinct languages from an 11-language prompt bank sequentially, and scores the collected replies offline via `lmfpd --input`.
    - Verifies in one pass: **model authenticity**, **long-context bait-and-switch routing**, **multimodal image compatibility**, **prefix cache hit rate**, and **latency / error rate**.
 
 ---
