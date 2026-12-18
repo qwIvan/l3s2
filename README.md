@@ -6,10 +6,10 @@ A standalone, self-contained, zero-dependency Python 3.10+ CLI auditor for exter
 
 Uses the **3-Long 2-Short (`l3s2`)** method — only **5 requests per model**:
 1. **2-Short calibration (~2s, near-zero cost)**:
-   - **Short 1 (empty baseline)**: detects hidden system prompt injection (`overhead`), and immediately short-circuits on HTTP 403 insufficient balance, HTTP 502 upstream errors, or HTTP 400 client restrictions.
-   - **Short 2 (fixed multi-script probe)**: computes the exact billing multiplier `(tok_2 - tok_1) / native_delta` to catch 2×/4× token inflation, and checks silent `response_model` remapping.
+   - **Short 1 (empty baseline)**: detects hidden system prompt injection (`overhead`), and immediately short-circuits on upstream HTTP/network errors while preserving the raw error detail.
+   - **Short 2 (fixed multi-script probe)**: computes the exact billing multiplier `(tok_2 - tok_1) / native_delta` to catch 2×/4× token inflation, and checks `response.model` remapping.
 2. **3-Long multimodal probes (~1 min)**:
-   - Shares a dynamically seeded 25K–35K token multi-turn code/log + 256×256 PNG image prefix (with `cache_control: ephemeral` on Anthropic), randomly samples 3 distinct languages from an 11-language prompt bank sequentially, and scores the collected replies offline via `lmfpd --input`.
+   - Shares a dynamically seeded 25K–35K token multi-turn code/log + 256×256 PNG image prefix (with `cache_control: ephemeral` + per-round `metadata.user_id` on Anthropic, and `prompt_cache_key` + `session_id`/`conversation_id` headers on OpenAI for sticky-session routing), randomly samples 3 distinct languages from an 11-language prompt bank sequentially, and scores the collected replies offline via `lmfpd --input`.
    - Verifies in one pass: **model authenticity**, **long-context bait-and-switch routing**, **multimodal image compatibility**, **prefix cache hit rate**, and **latency / error rate**.
 
 ---
@@ -26,19 +26,16 @@ Uses the **3-Long 2-Short (`l3s2`)** method — only **5 requests per model**:
 
 ## Quick Start
 
-### Option A: Run directly or symlink to `~/.local/bin` (Recommended)
+### Run directly
 ```bash
-# Optional: expose `l3s2` globally without touching system Python packages
-mkdir -p ~/.local/bin && ln -sf "$(pwd)/bin/l3s2" ~/.local/bin/l3s2
-
 # 1. Simplest usage: auto-discover & audit all supported Claude/OpenAI models from /v1/models
-l3s2 https://api.example.com -k "sk-xxx"
+./bin/l3s2 https://api.example.com -k "sk-xxx"
 
 # 2. Pass API key via environment variable (recommended for scripts/CI)
-API_KEY="sk-xxx" l3s2 https://api.example.com
+API_KEY="sk-xxx" ./bin/l3s2 https://api.example.com
 
 # 3. Audit specific models + 2 rounds (catch mixed pools) + export 0600 reports in English
-API_KEY="sk-xxx" l3s2 https://api.example.com \
+API_KEY="sk-xxx" ./bin/l3s2 https://api.example.com \
   --models claude-opus-5-5,claude-sonnet-5-5 \
   --rounds 2 \
   --lang en \
@@ -46,17 +43,34 @@ API_KEY="sk-xxx" l3s2 https://api.example.com \
   --vendor-md /tmp/vendor-summary.md
 
 # 4. Pass API key via stdin (keeps key out of shell history & argv)
-printf '%s' "sk-xxx" | l3s2 https://api.example.com --key-stdin
+printf '%s' "sk-xxx" | ./bin/l3s2 https://api.example.com --key-stdin
 
 # 5. Also include chat models from /v1/models that are not in the fingerprint bank
-API_KEY="sk-xxx" l3s2 https://api.example.com --all-models
+API_KEY="sk-xxx" ./bin/l3s2 https://api.example.com --all-models
 ```
 
-### Option B: Install as an editable Python package
+### Install as an editable Python package
 ```bash
 pip install -e .
 l3s2 https://api.example.com -k "sk-xxx"
 ```
+
+---
+
+## Verdicts & Flags
+
+`FAIL` is strictly reserved for confirmed tampering / fraud signals; operational, routing, and cache anomalies are reported as `WARN`:
+
+| Verdict | Flag | Meaning |
+|---|---|---|
+| **FAIL** | `MODEL_SUBSTITUTION` | Fingerprint matches neither the requested model nor the disclosed `response.model` |
+| **FAIL** | `MIXED_POOL` | Inconsistent model identity across rounds |
+| **FAIL** | `TOKEN_INFLATION` | Abnormal billing multiplier (`>= 1.25x` or `<= 0.75x`) |
+| **FAIL** | `PROMPT_INJECTION` | Empty-input baseline `> 100` tokens (hidden system prompt injection) |
+| **WARN** | `MODEL_MAPPED` | `response.model` differs from requested model, and fingerprint confirms `response.model` |
+| **WARN** | `CACHE_MISS` | Average prefix cache hit rate `< 50%` on turns 2–3 |
+| **WARN** | `UPSTREAM_ERROR` | Non-200 HTTP or network error during 2-short calibration (raw error preserved) |
+| **WARN** | `PARTIAL_OR_FULL_HTTP_ERROR` | Non-200 responses during 3-long probes |
 
 ---
 

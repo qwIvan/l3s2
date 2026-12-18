@@ -10,6 +10,7 @@ import time
 from typing import Callable
 import urllib.error
 import urllib.request
+import uuid
 
 from ..models import LongCtxRoundResult, LongCtxSample, is_model_match
 from .common import (
@@ -152,17 +153,22 @@ def _stream_openai(
     api_key: str,
     payload: dict,
     timeout: float,
+    session_id: str | None = None,
 ) -> tuple[LongCtxSample, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "openai-python/1.0",
+    }
+    if session_id:
+        headers["session_id"] = session_id
+        headers["conversation_id"] = session_id
     req = urllib.request.Request(
         f"{api_root}/responses",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": "openai-python/1.0",
-        },
+        headers=headers,
     )
     t0 = time.monotonic()
     http_status = 0
@@ -267,13 +273,22 @@ def run_longctx_round(
 ) -> LongCtxRoundResult:
     """Run one 3-long round sharing a 25K+ multimodal prefix and score offline via Dubias."""
     actual_seed = seed if seed is not None else secrets.randbits(32)
+    session_id = str(uuid.uuid4())
+    user_hash = hashlib.sha256(f"l3s2:{actual_seed}:{model}".encode("utf-8")).hexdigest()
+    anthropic_user_id = f"user_{user_hash}_account__session_{session_id}"
+
     if protocol == "anthropic":
         history = build_anthropic_history(history_pairs, actual_seed)
     else:
         history = build_openai_history(history_pairs, actual_seed)
     prefix_sha = hashlib.sha256(json.dumps(history, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
-    result = LongCtxRoundResult(round_index=round_index, seed=actual_seed, prefix_sha256_12=prefix_sha)
+    result = LongCtxRoundResult(
+        round_index=round_index,
+        seed=actual_seed,
+        prefix_sha256_12=prefix_sha,
+        session_id=session_id,
+    )
     dubias_inputs: list[dict] = []
     challenges = sample_challenges(actual_seed, k=3)
 
@@ -283,6 +298,7 @@ def run_longctx_round(
                 "model": model,
                 "max_tokens": max_tokens,
                 "stream": True,
+                "metadata": {"user_id": anthropic_user_id},
                 "messages": list(history) + [{"role": "user", "content": [{"type": "text", "text": ch["prompt"]}]}],
             }
             sample, text = _stream_anthropic(api_root, api_key, payload, timeout)
@@ -290,11 +306,12 @@ def run_longctx_round(
             payload = {
                 "model": model,
                 "stream": True,
+                "prompt_cache_key": session_id,
                 "input": list(history) + [{"role": "user", "content": [{"type": "input_text", "text": ch["prompt"]}]}],
             }
             if effort and effort.lower() != "none":
                 payload["reasoning"] = {"effort": effort}
-            sample, text = _stream_openai(api_root, api_key, payload, timeout)
+            sample, text = _stream_openai(api_root, api_key, payload, timeout, session_id=session_id)
 
         sample.challenge = idx
         sample.expected_count = ch["expected_count"]

@@ -54,9 +54,6 @@ class CalibrationResult:
     delta_tokens: int | None = None
     expected_delta: int = 0
     multiplier: float | None = None
-    self_identifies_cc: bool = False
-    cc_restricted: bool = False
-    insufficient_balance: bool = False
     upstream_error: str | None = None
     flags: list[str] = field(default_factory=list)
 
@@ -86,6 +83,7 @@ class LongCtxRoundResult:
     round_index: int
     seed: int
     prefix_sha256_12: str
+    session_id: str | None = None
     samples: list[LongCtxSample] = field(default_factory=list)
     prediction: str | None = None
     probability: float | None = None

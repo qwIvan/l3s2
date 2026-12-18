@@ -27,6 +27,7 @@ class MockChannelState:
     def __init__(self, mode: str = "healthy_claude"):
         self.mode = mode
         self.requests: list[tuple[str, dict]] = []
+        self.headers: list[dict[str, str]] = []
         self.long_call_count = 0
 
 
@@ -77,6 +78,7 @@ def make_handler(state: MockChannelState):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             state.requests.append((self.path, body))
+            state.headers.append({k.lower(): v for k, v in self.headers.items()})
 
             if state.mode == "cc_restricted":
                 self._send_json(400, {"error": {"message": "我们检测到您的客户端存在异常，请使用标准 Claude Code 客户端请求。"}})
@@ -95,14 +97,16 @@ def make_handler(state: MockChannelState):
 
         def _handle_anthropic(self, body: dict):
             model = body["model"]
+            resp_model = "claude-opus-5" if state.mode == "mapped_claude" else model
             if not body.get("stream"):
                 msg_content = body["messages"][0]["content"]
-                in_tok = 86 if msg_content == CALIBRATION_PROBE_TEXT else 23
+                base = 250 if state.mode == "prompt_injection_claude" else 9
+                in_tok = (base + 63) if msg_content == CALIBRATION_PROBE_TEXT else base
                 self._send_json(
                     200,
                     {
                         "id": "msg_test",
-                        "model": model,
+                        "model": resp_model,
                         "content": [{"type": "text", "text": "ok"}],
                         "usage": {"input_tokens": in_tok, "output_tokens": 2},
                     },
@@ -120,7 +124,7 @@ def make_handler(state: MockChannelState):
                 {
                     "type": "message_start",
                     "message": {
-                        "model": model,
+                        "model": resp_model,
                         "usage": {
                             "input_tokens": 420,
                             "cache_creation_input_tokens": cc,
@@ -211,10 +215,20 @@ class AuditorTests(unittest.TestCase):
             self.assertEqual(report.verdict, "PASS")
             self.assertEqual(len(state.requests), 5)  # Exactly 2 short + 3 long
             mr = report.models[0]
-            self.assertEqual(mr.calibration.overhead_tokens, 23)
+            self.assertEqual(mr.calibration.overhead_tokens, 9)
             self.assertEqual(mr.calibration.multiplier, 1.0)
             self.assertGreater(mr.longctx_rounds[0].cache_hit_pct_avg, 98.0)
             self.assertTrue(any(e.stage == "done" for e in events))
+
+            # Verify sticky session metadata.user_id is shared across all 3 long Anthropic requests
+            long_user_ids = [
+                (body.get("metadata") or {}).get("user_id")
+                for path, body in state.requests
+                if path == "/v1/messages" and body.get("stream")
+            ]
+            self.assertEqual(len(long_user_ids), 3)
+            self.assertEqual(len(set(long_user_ids)), 1)
+            self.assertIn("_account__session_", long_user_ids[0])
 
             # Verify 0600 file permissions, secret redaction, and vendor confidentiality
             with tempfile.TemporaryDirectory() as td:
@@ -252,6 +266,21 @@ class AuditorTests(unittest.TestCase):
             self.assertEqual(report.models[0].calibration.overhead_tokens, 7)
             self.assertEqual(report.models[0].calibration.multiplier, 1.0)
             self.assertEqual(report.models[0].longctx_rounds[0].cache_hit_pct_avg, 88.0)
+
+            # Verify sticky session prompt_cache_key + session_id/conversation_id headers across all 3 long OpenAI requests
+            long_oai = [
+                (body, hdrs)
+                for (path, body), hdrs in zip(state.requests, state.headers)
+                if path == "/v1/responses" and body.get("stream")
+            ]
+            self.assertEqual(len(long_oai), 3)
+            keys = {body.get("prompt_cache_key") for body, _ in long_oai}
+            sids = {hdrs.get("session_id") for _, hdrs in long_oai}
+            cids = {hdrs.get("conversation_id") for _, hdrs in long_oai}
+            self.assertEqual(len(keys), 1)
+            self.assertIsNotNone(next(iter(keys)))
+            self.assertEqual(keys, sids)
+            self.assertEqual(keys, cids)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -273,19 +302,62 @@ class AuditorTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_cc_restricted_and_insufficient_balance(self):
-        for mode, expected_flag in (("cc_restricted", "CC_RESTRICTED"), ("insufficient_balance", "INSUFFICIENT_BALANCE")):
+    def test_upstream_errors_return_warn_and_preserve_raw_detail(self):
+        for mode, expected_code in (("cc_restricted", "HTTP 400:"), ("insufficient_balance", "HTTP 403:")):
             srv, url, state = self._start_server(mode)
             try:
                 engine = AuditEngine(scorer=lambda s: {})
                 cfg = AuditConfig(base_url=url, api_key="sk-test", models=["claude-opus-5-5"], history_pairs=1)
                 report = engine.run(cfg)
-                self.assertEqual(report.verdict, "FAIL")
-                self.assertEqual(len(state.requests), 1)
-                self.assertIn(expected_flag, report.models[0].flags)
+                self.assertEqual(report.verdict, "WARN")
+                mr = report.models[0]
+                self.assertEqual(mr.flags, ["UPSTREAM_ERROR"])
+                self.assertIn(expected_code, mr.calibration.upstream_error)
+                self.assertIsNotNone(mr.skipped_longctx_reason)
+                # 400 retries once with "." before short-circuiting; 403 short-circuits immediately
+                self.assertLessEqual(len(state.requests), 2)
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_transparent_model_mapped_is_warn_not_substitution(self):
+        srv, url, _ = self._start_server("mapped_claude")
+        try:
+            scorer = lambda s: {
+                "analysis": {
+                    "prediction": "claude-opus-5",
+                    "probability": 0.998,
+                    "results": [{"display_name": "claude-opus-5", "score": 3.5, "probability": 0.998}],
+                }
+            }
+            engine = AuditEngine(scorer=scorer)
+            cfg = AuditConfig(base_url=url, api_key="sk-test", models=["claude-opus-4-7"], history_pairs=1)
+            report = engine.run(cfg)
+            self.assertEqual(report.verdict, "WARN")
+            self.assertEqual(report.models[0].flags, ["MODEL_MAPPED"])
+            self.assertNotIn("MODEL_SUBSTITUTION", report.models[0].flags)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_prompt_injection_alone_triggers_fail(self):
+        srv, url, _ = self._start_server("prompt_injection_claude")
+        try:
+            scorer = lambda s: {
+                "analysis": {
+                    "prediction": "claude-opus-5.5",
+                    "probability": 0.999,
+                    "results": [{"display_name": "claude-opus-5.5", "score": 3.6, "probability": 0.999}],
+                }
+            }
+            engine = AuditEngine(scorer=scorer)
+            cfg = AuditConfig(base_url=url, api_key="sk-test", models=["claude-opus-5-5"], history_pairs=1)
+            report = engine.run(cfg)
+            self.assertEqual(report.verdict, "FAIL")
+            self.assertEqual(report.models[0].flags, ["PROMPT_INJECTION"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_multi_round_mixed_pool_detection(self):
         srv, url, _ = self._start_server("healthy_openai")

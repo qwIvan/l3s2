@@ -229,17 +229,6 @@ def _extract_usage_and_meta(protocol: str, body: dict) -> tuple[int | None, str 
 
 
 def _classify_error(status: int, raw: str, res: CalibrationResult) -> None:
-    low = (raw or "").lower()
-    if status == 400 and ("claude code" in low or "客户端存在异常" in raw):
-        res.cc_restricted = True
-        res.flags.append("CC_RESTRICTED")
-        res.upstream_error = "HTTP 400: 服务端要求标准 Claude Code 客户端"
-        return
-    if status in (402, 403) and any(k in low for k in ("balance", "insufficient", "quota", "余额")):
-        res.insufficient_balance = True
-        res.flags.append("INSUFFICIENT_BALANCE")
-        res.upstream_error = f"HTTP {status}: 余额不足"
-        return
     res.flags.append("UPSTREAM_ERROR")
     snippet = raw.strip().replace("\n", " ")[:180]
     res.upstream_error = f"HTTP {status}: {snippet}" if status else f"Network error: {snippet}"
@@ -256,9 +245,9 @@ def run_calibration(
     expected_delta = EXPECTED_DELTA_ANTHROPIC if protocol == "anthropic" else EXPECTED_DELTA_OPENAI
     res = CalibrationResult(expected_delta=expected_delta)
 
-    # Short 1: empty baseline (fallback to "." only if gateway rejects empty string with non-CC 400)
+    # Short 1: empty baseline (fallback to "." if gateway rejects empty string with 400)
     st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, "", timeout)
-    if st1 == 400 and "claude code" not in raw1.lower() and "客户端存在异常" not in raw1:
+    if st1 == 400:
         st1, body1, raw1 = _send_short_request(api_root, api_key, protocol, model, ".", timeout)
     res.http_status_base = st1
 
@@ -266,12 +255,9 @@ def run_calibration(
         _classify_error(st1, raw1, res)
         return res
 
-    tok1, rm1, reply1 = _extract_usage_and_meta(protocol, body1)
+    tok1, rm1, _ = _extract_usage_and_meta(protocol, body1)
     res.overhead_tokens = tok1
     res.response_model = rm1
-    if "claude code" in reply1.lower():
-        res.self_identifies_cc = True
-        res.flags.append("HIDDEN_CC_PROMPT")
 
     # Short 2: fixed calibration sentence
     st2, body2, raw2 = _send_short_request(api_root, api_key, protocol, model, CALIBRATION_PROBE_TEXT, timeout)

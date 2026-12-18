@@ -12,6 +12,8 @@ from .models import (
     AuditReport,
     CalibrationResult,
     ModelAuditResult,
+    is_model_match,
+    normalize_model_name,
 )
 from .probes.calibration import fetch_models_list, plan_target_models, run_calibration
 from .probes.common import normalize_api_root, offline_score_dubias
@@ -20,7 +22,7 @@ from .probes.longctx import run_longctx_round
 TOOL_NAME = "l3s2 (三长两短)"
 TOOL_VERSION = "1.0.0"
 
-FATAL_CALIBRATION_FLAGS = {"CC_RESTRICTED", "INSUFFICIENT_BALANCE", "UPSTREAM_ERROR"}
+SHORT_CIRCUIT_CALIBRATION_FLAGS = {"UPSTREAM_ERROR"}
 
 
 def _evaluate_model_verdict(res: ModelAuditResult) -> None:
@@ -38,11 +40,25 @@ def _evaluate_model_verdict(res: ModelAuditResult) -> None:
     for rd in res.longctx_rounds:
         if any(s.http_status != 200 for s in rd.samples):
             any_http_fail = True
-        if rd.model_match is False:
+
+        # Transparent remapping: if response.model differs from requested model AND fingerprint matches response.model,
+        # record MODEL_MAPPED (WARN) rather than MODEL_SUBSTITUTION (FAIL).
+        resp_model = (cal.response_model if cal and cal.response_model else None) or next(
+            (s.response_model for s in rd.samples if s.response_model), None
+        )
+        effective_match = rd.model_match
+        if rd.model_match is False and resp_model and rd.prediction and is_model_match(resp_model, rd.prediction):
+            effective_match = True
+            if normalize_model_name(resp_model) != normalize_model_name(res.model):
+                if not normalize_model_name(resp_model).startswith(normalize_model_name(res.model)):
+                    if "MODEL_MAPPED" not in flags:
+                        flags.append("MODEL_MAPPED")
+
+        if effective_match is False:
             if "MODEL_SUBSTITUTION" not in flags:
                 flags.append("MODEL_SUBSTITUTION")
-        if rd.model_match is not None:
-            matches.append(rd.model_match)
+        if effective_match is not None:
+            matches.append(effective_match)
         if rd.cache_hit_pct_avg is not None and rd.cache_hit_pct_avg < 50.0:
             low_cache = True
 
@@ -55,13 +71,12 @@ def _evaluate_model_verdict(res: ModelAuditResult) -> None:
 
     res.flags = flags
 
+    # FAIL is strictly reserved for confirmed tampering / fraud signals.
     fail_triggers = {
         "MODEL_SUBSTITUTION",
         "MIXED_POOL",
         "TOKEN_INFLATION",
-        "INSUFFICIENT_BALANCE",
-        "UPSTREAM_ERROR",
-        "CC_RESTRICTED",
+        "PROMPT_INJECTION",
     }
     if any(f in fail_triggers for f in flags):
         res.verdict = "FAIL"
@@ -226,13 +241,20 @@ class AuditEngine:
                     ),
                 )
             )
-            # Circuit-breaker: skip expensive 3-long if fatal or severe >=1.8x inflation (unless --force)
+            # Circuit-breaker: skip expensive 3-long if upstream errored or severe >=1.8x inflation (unless --force)
             severe_inflation = cal.multiplier is not None and cal.multiplier >= 1.8
-            if not config.force_longctx and (any(f in FATAL_CALIBRATION_FLAGS for f in cal.flags) or severe_inflation):
+            if not config.force_longctx and (any(f in SHORT_CIRCUIT_CALIBRATION_FLAGS for f in cal.flags) or severe_inflation):
                 reason = cal.upstream_error or f"severe_token_inflation_{cal.multiplier}x"
                 res.skipped_longctx_reason = reason
                 _evaluate_model_verdict(res)
-                emit(AuditEvent(stage="model_done", model=model, status="fail", message=f"short-circuited: {reason}"))
+                emit(
+                    AuditEvent(
+                        stage="model_done",
+                        model=model,
+                        status="warn" if res.verdict == "WARN" else "fail",
+                        message=f"short-circuited: {reason}",
+                    )
+                )
                 return res
 
         # Phase 2: 3-long 25K+ multimodal rounds
